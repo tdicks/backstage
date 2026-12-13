@@ -1,66 +1,75 @@
-# API + SPA Migration
+# Backstage v2: API + SPA Rebuild
 
 ## Context
-The Blade + Alpine UI has outgrown its design. Several surfaces poll the server and swap in
-server-rendered HTML fragments (`SessionCardFragment`, `resources/js/utils/sessionFragments.js`,
-`summaryPollId` in `sessionCards.js`), which makes concurrent editing awkward and lets UI state drift
-between pages. The UI also has visual inconsistencies that are cheaper to fix with a rebuild than
-piecemeal.
+The current Blade + Alpine app is treated as a proof of concept. It showed what people need (sign-up
+sheets for jams, sets organised in advance, a shared list of standards), but it grew feature by
+feature without a shared model. Pages poll the server and swap in HTML fragments
+(`SessionCardFragment`, `resources/js/utils/sessionFragments.js`), concurrent editing is awkward, and
+the navigation has about twelve destinations that overlap.
 
-Goal: move to a versioned JSON API in Laravel plus a React single-page app, migrating one surface at a
-time while the existing UI keeps working. The Eloquent models stay as they are; relationships are added
-only where the API needs them.
+Goal: build Backstage v2 from a clean start, as a versioned JSON API in Laravel plus a React
+single-page app, designed around one idea: **a sign-up sheet passed around a jam, except everyone
+has it on their phone or tablet**. Existing data is imported; nobody re-registers or re-enters sets.
 
-Progress is tracked in the "Backstage SPA Migration" project plan artifact. The AI rule changes this
-work needs are listed in `.ai/roadmap/api-spa-migration-ai-rules-gap-analysis.md`.
+The product design lives in the "Backstage Design Brief" (Claude Doc). Progress is tracked in the
+"Backstage SPA Migration" project plan artifact. AI rule changes are listed in
+`.ai/roadmap/api-spa-migration-ai-rules-gap-analysis.md`.
+
+## Core Model
+Four core things, three links where the rules live. Everything else is built around them.
+
+| Core | Notes |
+| --- | --- |
+| Person | An account or a **guest** (a name on a sheet with no account, claimable later). Deleted accounts are anonymised, not removed. |
+| Song | One shared songbook. Standards are a flag on a song, with its usual parts. Replaces Jam Standards. |
+| Jam | A date, a venue, sign-ups open or closed, a running order on the night. |
+| Set | Belongs to a jam (or to no jam yet, when planned in advance). Has an owner and collaborators. |
+
+| Link | Rules |
+| --- | --- |
+| Set song (set ↔ song) | Position, notes, who asked for it. |
+| Slot (set song ↔ part ↔ person) | Free, taken, not taking names; one name per person per song; part conflicts. |
+| Attendance (jam ↔ person) | Coming, then checked in at the door. |
+
+Built around them: swaps and asks, "I can play this", standards suggestions, collaborators,
+attachments, activity and notifications, settings.
 
 ## Target Architecture
 
 ### Hosting and auth
-- The SPA is served by this Laravel app on the same origin, under `/app/*`: one catch-all web route
-  returns a minimal Blade shell that mounts React.
-- Built by the existing Vite setup as a second entry point. Source lives under `resources/js/spa/`
-  (no new top-level directory).
-- Authentication uses Laravel Sanctum in SPA (stateful cookie) mode. Users log in once (password or
-  Socialite) and the session is shared by both UIs. No API tokens for the browser.
+- One Laravel app serves both the API and the SPA shell on the same origin.
+- Laravel Sanctum in SPA (stateful cookie) mode. Password and Socialite login carry over from v1.
+- Guests get a long-lived, device-bound guest session scoped to the jams they joined. They can read
+  the sheet, put their own name down and take it off. Nothing else.
 
 ### API
-- Routes in `routes/api.php` under `/api/v1`, protected by `auth:sanctum`.
-- Controllers in `App\Http\Controllers\Api\V1\*`, thin: authorize, validate, call a domain action,
-  return a resource.
-- Validation in Form Requests (currently almost all validation is inline in controllers).
-- Responses through Eloquent API Resources (`App\Http\Resources\V1\*`). One consistent error format
-  (Laravel's default 422 shape) and one pagination envelope.
-- Existing Policies remain the source of truth for authorization.
-- **Shared domain logic.** Before an endpoint is built, the business rules it needs are extracted from
-  the web controller into action/service classes (`app/Services` or an `app/Actions` folder, if
-  approved). Both the web and API controllers call the same code while both UIs exist.
-- **Abilities in responses.** Every resource the UI can act on includes an `abilities` object computed
-  server-side from policies and the set-state/visibility matrix, e.g.
-  `{"take": true, "request": false, "release": false, "edit": true}`. The SPA renders from these flags
-  and never re-derives permission logic.
+- `/api/v1`, `auth:sanctum` (plus the guest guard where allowed).
+- Thin controllers under `App\Http\Controllers\Api\V1`: authorize, validate (Form Request), call a
+  domain action, return an Eloquent API Resource.
+- One error format (Laravel's 422 shape) and one pagination envelope.
+- **Abilities in responses.** Every resource the UI can act on includes server-computed `abilities`
+  (`{"take": true, "ask": false, "rub_out": true}`). The SPA never re-derives permissions.
+- Business rules live in domain actions, which also fire broadcast events.
 
-### Concurrency
-- **Reads:** TanStack Query caches server state per query key. Stale data is refetched on focus, on
-  interval (first step), and on realtime events (later step).
-- **Realtime:** Laravel Reverb + Echo. Models broadcast small "changed" events on private channels
-  (per jam session, per set, per user). The SPA invalidates the matching query keys; it does not apply
-  payloads directly. Polling remains as the fallback when the socket is down.
-- **Writes:** optimistic concurrency. Mutable resources expose a `version` (or `updated_at`). Clients
-  send it with writes; a stale write returns `409 Conflict` with the current resource so the UI can
-  show what changed. Highest priority: song/slot reordering, taking/releasing slots, set settings.
-- Optimistic UI updates are allowed for low-risk actions, with rollback on error.
+### Concurrency and poor signal
+- **Reads:** TanStack Query caches server state; realtime events invalidate query keys. Polling is
+  the fallback when the socket is down.
+- **Realtime:** Laravel Reverb + Echo. Small "changed" events on private channels per jam, set and
+  person. Payloads are not applied directly.
+- **Writes:** optimistic UI with small requests. Mutable resources carry a `version`; a stale write
+  returns `409 Conflict` with the current state, and the UI says who got there first.
+- **Offline:** writes made without signal queue on the device and replay in order when the
+  connection returns. A quiet marker shows "Saving…" / "Offline"; a write that finally fails says
+  which change it was. The last loaded sheet stays readable offline.
 
 ### Frontend stack
-- React + TypeScript, TanStack Query, React Router (or TanStack Router).
-- UI primitives: shadcn/ui (Radix + Tailwind 4). Icons: Heroicons for React, keeping the current
-  icon-per-action mapping.
-- A design-token layer that carries over the existing colour semantics (amber = action, emerald =
-  success, dark emerald = live, sky = current user, red = error, purple = info).
-- TypeScript types generated from the API (Scramble → OpenAPI → `openapi-typescript`).
-- Tests: Vitest + Testing Library for components; Pest browser tests (`pestphp/pest-plugin-browser`,
-  Playwright under the hood) for end-to-end and multi-user concurrency scenarios, written in PHP with
-  the existing factories.
+- React + TypeScript, TanStack Query, React Router or TanStack Router (choose in Phase 1).
+- Radix + shadcn/ui on Tailwind 4, Heroicons. Colour tokens from the brief (amber action, sky you,
+  emerald others, dark emerald live, purple gap for you, red error). Dark theme for live and door
+  views.
+- Types generated from the API: Scramble → OpenAPI → `openapi-typescript`.
+- Tests: Pest for API and domain; Vitest + Testing Library for components; Pest browser tests for
+  journeys and multi-user concurrency.
 
 ## Approved Dependencies
 Approved on 2026-11-15. Agents may install these when the relevant phase needs them without asking
@@ -77,85 +86,123 @@ again. Anything not on this list still needs approval.
 | `@tanstack/react-query` | npm | Server-state cache, refetching, mutations | 1 |
 | `react-router` (or `@tanstack/react-router`) | npm | Client-side routing; choose one in Phase 1 | 1 |
 | Radix UI primitives + shadcn/ui (and its helpers: `class-variance-authority`, `clsx`, `tailwind-merge`) | npm | Accessible component building blocks styled with Tailwind | 1 |
-| `@heroicons/react` | npm | Icon set matching the current UI | 1 |
+| `@heroicons/react` | npm | Icon set | 1 |
 | `openapi-typescript` (and optionally `openapi-fetch`) | npm (dev) | TypeScript types generated from the OpenAPI spec | 1 |
 | `vitest`, `@testing-library/react`, `@testing-library/user-event`, `jsdom` | npm (dev) | Component tests | 1 |
 | `laravel-echo`, `pusher-js` | npm | Client for Reverb channels | 3 |
 
+The offline write queue is built on TanStack Query's paused mutations and persistence. If a
+persistence package is needed (`@tanstack/query-sync-storage-persister` or similar), it needs
+approval first.
+
+## Data Migration
+The importer is an Artisan command in v2 that reads the v1 database through a second, read-only
+`legacy` connection. It never writes to v1.
+
+### Mapping
+| v1 tables | v2 | Notes |
+| --- | --- | --- |
+| `users`, `social_accounts` | Person | Password hashes and social logins carry over. |
+| `songs` (one copy per set) | Song + Set song | Matched into one songbook entry (see Songbook matching). |
+| `jam_standard_songs`, `jam_standard_slots` | Song (standard) + usual parts | Merged with the set songs. |
+| `slots` incl. `manual_performer_name` | Slot | Written-in names become guests. |
+| `slot_types`, `slot_type_conflicts` | Parts + conflict rules | The `name` enum becomes rows. |
+| `jam_session_attendances`, `jam_session_sign_ins` | Attendance | One record per person per jam. |
+| `jam_standard_user_slots` | "I can play this" | |
+| `band_templates`, `band_template_slots` | Quick sets | |
+| `slot_assignments`, `song_requests`, `jam_standard_song_requests` | Swaps, asks, standard suggestions | Pending items for upcoming jams; history to decide. |
+| `attachments` | Attachments | Stored files copied too. |
+| `jam_sessions`, `sets` | Jam, Set | Soft-deleted rows: import or purge, to decide. |
+| `notifications`, `notices`, `notice_dismissals`, `notification_push_subscriptions` | Not imported | Push subscriptions are tied to the v1 origin and VAPID keys. |
+
+### Songbook matching
+One normaliser is shared by the import and the live songbook lookup:
+- Case, punctuation, a leading "The", and "&" vs "and" are ignored.
+- Version tags in brackets or after a dash are stripped: Remastered, Remaster YYYY, Live, Live at …,
+  Radio Edit, Single Version, Mono, Stereo, Demo, Bonus Track, Deluxe. So "Enter Sandman
+  (Live at Monsters of Rock 1992)" matches "Enter Sandman".
+- "feat." credits are dropped from the artist.
+- Exact normalised matches merge automatically. Near matches (edit distance or token overlap above a
+  threshold) go to a review list.
+
+### Process
+1. **Idempotent runs.** A `legacy_imports` table maps each v1 table + id to its v2 record, so the
+   command can run repeatedly and pick up where it left off.
+2. **Dry run** (`--dry-run`): a report with counts in and out per table, unmapped rows, and the
+   songbook review list.
+3. **Review decisions** (merge, keep separate, fix title) are stored and reused on every later run.
+4. **Rehearsal** on a copy of production until the report is clean, then spot checks: several
+   people's histories and one complete past jam compared against v1.
+5. **Cutover between jams:** v1 read-only, final import, domain switch, v1 URLs redirected to the
+   matching v2 jam or set (shared links live in group chats).
+6. v1 stays available read-only for a few weeks as a fallback.
+
+Run the first dry run early (Phase 2): the size of the songbook review list affects the timeline.
+
 ## Phases
 
 ### Phase 0: Decisions
-- ~~Approve new dependencies~~ Approved (2026-11-15). See "Approved Dependencies" below.
-- Confirm SPA source location (`resources/js/spa/`) and URL prefix (`/app`).
-- Confirm location for extracted domain logic (`app/Services` vs. new `app/Actions`).
-- Apply the AI rule changes from the gap analysis before writing feature code.
+- ~~Approve new dependencies~~ Approved (2026-11-15).
+- New repository for v2, or a clean app in this one.
+- Location for domain logic (`app/Actions` vs `app/Services`).
+- Settle the open questions in the design brief (guest claims, recycle bin import, request history).
+- Feature inventory: every v1 feature marked keep, merge, rework or drop against the brief.
+- Apply the AI rule changes from the gap analysis.
 
 ### Phase 1: Foundations
-- Install Sanctum (`php artisan install:api`), configure stateful domains, CSRF cookie flow.
-- `api/v1` route group, rate limiting, `GET /api/v1/me` (user, roles, preferences, feature flags).
-- API conventions in code: base resource, abilities helper, error/pagination shape, version check
-  middleware or trait for 409 handling.
-- SPA shell route + Blade view + Vite entry; router, query client, auth bootstrap, app layout.
-- Design system: tokens, typography, buttons, modal/dialog, panel, badge, menu, toast, form fields,
-  empty/loading/error states.
-- Per-user "Try the new UI" toggle and links between the two UIs for the same entity.
-- Test infrastructure: Pest API test helpers, Pest browser plugin, Vitest config, CI wiring.
-- Type generation pipeline.
+- Laravel 13 app, Sanctum, `/api/v1` group, rate limiting, `GET /api/v1/me`.
+- API conventions in code: base resource, abilities helper, error and pagination shape, 409 handling.
+- SPA shell, router, query client, auth bootstrap, the five places (Home, Sheets, My sets, Songbook,
+  You).
+- Design system from the brief: tokens, slot component, set card, person chip, badges, Undo toast,
+  connection marker, confirmation for irreversible actions only.
+- Test infrastructure (Pest API helpers, Pest browser plugin, Vitest) and type generation.
 
-### Phase 2: First slice: jam sessions and set cards
-The surface with the most concurrency pain (`SessionController`, `JamSessionController`,
-`SetController`, `SlotController`, `SlotAssignmentController`, `SongController`,
-`SongRequestController`, `AttachmentController`, `SetCollaboratorController`, `LiveJamController`).
-- Extract domain actions; add API endpoints and resources with abilities.
-- Pest API tests covering the full visibility matrix (closed session, performed set,
-  `signups_open` / `free_for_all` / `song_requests` combinations, each role).
-- React pages: session list, session detail with set cards, slot actions, song requests,
-  attachments, collaborators, reordering with conflict handling.
-- Polling through TanStack Query `refetchInterval` as the interim refresh.
+### Phase 2: Core model and import
+- Migrations, models, factories and seeders for the core model and links.
+- Songbook normaliser with unit tests drawn from real v1 titles.
+- Importer with mapping table, dry-run report and review decisions. First dry run on a production
+  copy.
 
-### Phase 3: Realtime
-- Install Reverb + Echo, `routes/channels.php` authorization for session/set/user channels.
-- Broadcast events from the domain actions (not controllers) so both UIs trigger them.
-- SPA: subscribe per page, invalidate query keys, presence for "who's here" where useful.
-- Pest browser tests with two users: change in one browser, visible in the other without reload.
-- Optionally point the legacy Alpine polling at the same events to reduce load until cutover.
+### Phase 3: The sheet
+- Jam sheet: sets, set songs, slots; sign up, take your name off, ask to swap, not taking names.
+- Pencil-and-eraser editing: start a set, write a song (songbook → online → write in), add a part,
+  rub out with Undo.
+- Guests: join by link or QR code with only a name; account offer after the first song; claiming.
+- Reverb realtime, 409 handling, offline write queue, connection marker.
+- Pest browser tests with two users on the same sheet, including a simulated offline write.
 
-### Phase 4: Remaining surfaces
-Each one is a vertical slice: extract logic → API + tests → React page → parity check.
-1. My sets and planned sets (`MySetsController`, `PlannedSetController`).
-2. Jam Standards, quick sets, capabilities, song requests (`JamStandard*Controller`).
-3. Slot finder and practice plan (`SlotFinderController`, `PracticePlanController`).
-4. Jam register and attendance (`JamRegisterController`, `JamSessionAttendanceController`).
-5. Dashboard and widgets (`DashboardController`, `DashboardWidgetCatalog`): replace gridstack Blade
-   widgets with a React widget contract.
-6. Notifications, push subscriptions, notices (`Notification*Controller`, `NoticeDismissalController`).
-7. Profile, user directory, band templates, recycle bin, Deezer lookups.
-8. Admin (`Admin\*`).
+### Phase 4: The other places
+- Songbook: search, standards filter, "I can play this", suggest as a standard, admin merges.
+- My sets (planned sets, quick sets), Home (your next jam, needs you, gaps for you, changes), You
+  (profile, settings, directory, admin).
 
-### Phase 5: Cross-cutting features
-- Feature tours: port the runner to React; keep tour definitions in `resources/tours/*.yaml` and the
-  `app:validate-feature-tours-config` check working against SPA anchors.
-- Help page content moved into the SPA.
-- Web push service worker and notification popups working from the SPA.
-- Decide which public pages stay server-rendered (share links, welcome, static pages, auth screens).
+### Phase 5: On the night
+- Live view (running order, now playing, you're up next) and host controls.
+- Door view (check-in, write in a guest). Dark theme for both.
 
-### Phase 6: Cutover and decommission
-- Make the SPA the default for everyone; keep the legacy UI reachable for a short grace period.
-- Redirect map from legacy routes to SPA routes, including links in emails and push notifications.
-- Remove Blade views, Alpine components, fragment renderers and web controllers no longer used;
-  retire Alpine-specific rules.
-- Remove Alpine, gridstack and sortable dependencies if unused.
+### Phase 6: Notifications
+- Activity and notifications reworked from the v1 catalog to fit the sheet; web push from the SPA.
 
-## Working Rules During Migration
-- While both UIs exist, domain logic lives in shared actions/services, never in only one controller.
-- New features go into the SPA only. The legacy UI gets bug fixes, not features.
-- Each slice ships with API feature tests, component tests for non-trivial UI, and at least one
-  Pest browser journey.
-- A slice is done when the SPA page reaches parity with the legacy page and the "Try the new UI"
-  toggle routes there.
+### Phase 7: Rehearsal and cutover
+- Full import rehearsals, spot checks, redirect map from v1 URLs.
+- "What's changed" welcome on first visit. Launch on an ordinary day between jams, since the app is
+  used to organise sets before the night.
+- v1 read-only, final import, switch, fallback period, then decommission v1.
+
+## Working Rules
+- v1 gets bug fixes only; new features go into v2.
+- Domain rules live in actions, never in controllers or the SPA.
+- Each slice ships with API feature tests, component tests for non-trivial UI, and at least one Pest
+  browser journey.
+- Every screen passes the brief's feature-fit test ("Where would this be on paper?").
 
 ## Risks
-- Logic drift between web and API controllers: mitigated by extracting actions first.
-- Permission drift in the UI: mitigated by server-computed abilities.
-- Scope creep from the redesign: freeze the design-system primitives in Phase 1 before building pages.
-- Long dual-running period: keep slices small and cut over surfaces as they reach parity.
+- **Songbook dedupe size:** a long review list delays cutover. Mitigated by an early dry run and
+  saved review decisions.
+- **Import gaps:** v1 data that doesn't fit the new model. Mitigated by the dry-run report and
+  rehearsals on production copies.
+- **Offline writes conflicting:** two queued changes to the same slot. The server's 409 decides; the
+  device shows who got there first.
+- **Scope creep:** every new idea goes through the feature-fit test before it is built.
+- **Reverb hosting:** needs a long-running process alongside the app (confirmed available).
