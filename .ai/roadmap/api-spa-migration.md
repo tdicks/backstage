@@ -39,8 +39,11 @@ attachments, activity and notifications, settings.
 ### Hosting and auth
 - One Laravel app serves both the API and the SPA shell on the same origin.
 - Laravel Sanctum in SPA (stateful cookie) mode. Password and Socialite login carry over from v1.
-- Guests get a long-lived, device-bound guest session scoped to the jams they joined. They can read
-  the sheet, put their own name down and take it off. Nothing else.
+- Guests get a device-bound guest session scoped to the jam they joined, which expires when that
+  jam's session ends. They can read the sheet, put their own name down and take it off. Nothing
+  else. Their names stay on the sheet after expiry and remain claimable.
+- A guest becomes an account by giving an email address (verified by emailed link). The guest's
+  slots and attendance move to the new account.
 
 ### API
 - `/api/v1`, `auth:sanctum` (plus the guest guard where allowed).
@@ -168,7 +171,8 @@ Run the first dry run early (Phase 2): the size of the songbook review list affe
 - Jam sheet: sets, set songs, slots; sign up, take your name off, ask to swap, not taking names.
 - Pencil-and-eraser editing: start a set, write a song (songbook → online → write in), add a part,
   rub out with Undo.
-- Guests: join by link or QR code with only a name; account offer after the first song; claiming.
+- Guests: join by link or QR code with only a name; access ends when the jam ends; create an
+  account with an email address at any time (offered after the first song); claiming.
 - Reverb realtime, 409 handling, offline write queue, connection marker.
 - Pest browser tests with two users on the same sheet, including a simulated offline write.
 
