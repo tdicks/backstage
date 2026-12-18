@@ -39,9 +39,10 @@ attachments, activity and notifications, settings.
 ### Hosting and auth
 - One Laravel app serves both the API and the SPA shell on the same origin.
 - Laravel Sanctum in SPA (stateful cookie) mode. Password and Socialite login carry over from v1.
-- Guests get a device-bound guest session scoped to the jam they joined, which expires when that
-  jam's session ends. They can read the sheet, put their own name down and take it off. Nothing
-  else. Their names stay on the sheet after expiry and remain claimable.
+- Guests get a device-bound guest session scoped to the jam they joined, which expires when the
+  host closes that jam's session (no time-based fallback for now; revisit if hosts forget). They
+  can read the sheet, put their own name down and take it off. Nothing else. Their names stay on
+  the sheet after expiry and remain claimable.
 - A guest becomes an account by giving an email address (verified by emailed link). The guest's
   slots and attendance move to the new account.
 
